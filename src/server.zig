@@ -1004,17 +1004,18 @@ pub const ServerEngine = struct {
         sendJson(s.fd, 200, jbuf.items);
     }
 
-    fn admitIntoErgoSlot(self: *ServerEngine, sid: usize, slot_ctx: u32, req: PendingHttpReq, s: *ErgoBatchSlot) void {
-        defer req.freeBody();
+    fn admitIntoErgoSlot(self: *ServerEngine, sid: usize, slot_ctx: u32, req: PendingHttpReq, s: *ErgoBatchSlot) bool {
+        var consumed = true;
+        defer if (consumed) req.freeBody();
         if (req.kind == .stream_parallel) {
             sendError(req.fd, 503, "server_busy", "stream-parallel cannot run while continuous batching wave is active");
             _ = close(req.fd);
-            return;
+            return true;
         }
         const parsed = std.json.parseFromSlice(std.json.Value, self.a, req.body, .{}) catch {
             sendError(req.fd, 400, "invalid_request_error", "invalid JSON");
             _ = close(req.fd);
-            return;
+            return true;
         };
         defer parsed.deinit();
         const obj = parsed.value.object;
@@ -1054,16 +1055,23 @@ pub const ServerEngine = struct {
         const prompt_ids = self.tokenizeErgoHttpBody(obj, req.isChat(), enable_thinking) catch {
             sendError(req.fd, 400, "invalid_request_error", "failed to parse messages/prompt");
             _ = close(req.fd);
-            return;
+            return true;
         };
         defer self.a.free(prompt_ids);
 
-        if (prompt_ids.len == 0 or prompt_ids.len >= slot_ctx) {
-            const msg = std.fmt.allocPrint(self.a, "prompt length ({d}) out of per-stream context range (1..{d})", .{ prompt_ids.len, slot_ctx - 1 }) catch "prompt length invalid";
+        if (prompt_ids.len == 0 or prompt_ids.len >= self.model.max_context) {
+            const msg = std.fmt.allocPrint(self.a, "prompt length ({d}) out of context range (1..{d})", .{ prompt_ids.len, self.model.max_context - 1 }) catch "prompt length invalid";
             defer if (prompt_ids.len > 0) self.a.free(msg);
             sendError(req.fd, 400, "invalid_request_error", msg);
             _ = close(req.fd);
-            return;
+            return true;
+        }
+        // Defer prompts that need more context than one batched slot slice to the
+        // solo full-context path (full max_context + Ergo-dspark) instead of 400ing.
+        const min_room: usize = @min(max_toks, @min(@as(usize, 8192), @as(usize, slot_ctx) / 2));
+        if (prompt_ids.len >= slot_ctx or prompt_ids.len + min_room > slot_ctx) {
+            consumed = false;
+            return false;
         }
 
         s.* = .{
@@ -1102,7 +1110,7 @@ pub const ServerEngine = struct {
         if (s.stream) {
             if (!writeAll(s.fd, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n")) {
                 s.freeSlot(self.a);
-                return;
+                return true;
             }
         }
 
@@ -1113,13 +1121,13 @@ pub const ServerEngine = struct {
             std.debug.print("Ergo batch prefill error (slot {d}): {}\n", .{ sid, err });
             if (!s.stream) sendError(s.fd, 500, "internal_error", "prefill failed");
             s.freeSlot(self.a);
-            return;
+            return true;
         };
 
         s.t_decode_start = nowMs();
         if (s.max_tokens == 0) {
             self.finishErgoBatchSlot(s);
-            return;
+            return true;
         }
 
         const first_tok = if (s.sampling.temperature <= 0.0 and !s.has_penalties)
@@ -1129,7 +1137,7 @@ pub const ServerEngine = struct {
 
         if (self.model.c.isEos(first_tok)) {
             self.finishErgoBatchSlot(s);
-            return;
+            return true;
         }
         if (s.has_penalties) {
             if (s.counts.getOrPut(first_tok)) |gop| { gop.value_ptr.* = if (gop.found_existing) gop.value_ptr.* + 1 else 1; } else |_| {}
@@ -1146,6 +1154,7 @@ pub const ServerEngine = struct {
         if (s.hit_stop or s.tokens_generated >= s.max_tokens or s.pos + 1 >= slot_ctx) {
             self.finishErgoBatchSlot(s);
         }
+        return true;
     }
 
     fn serveHostErgoConcurrent(self: *ServerEngine, srv_fd: c_int) !void {
@@ -1161,15 +1170,36 @@ pub const ServerEngine = struct {
             for (pending.items) |r| { _ = close(r.fd); r.freeBody(); }
             pending.deinit(self.a);
         }
+        var solo_pending: std.ArrayList(PendingHttpReq) = .empty;
+        defer {
+            for (solo_pending.items) |r| { _ = close(r.fd); r.freeBody(); }
+            solo_pending.deinit(self.a);
+        }
         var slots: [batch_mod.max_streams]ErgoBatchSlot = @splat(.{});
         defer for (&slots) |*s| s.freeSlot(self.a);
 
         const force_batch = (std.c.getenv("ERGO_CONT_BATCH") != null);
 
         while (true) {
+            // Drain any long-context requests deferred from a batch wave on the full-context solo path.
+            if (solo_pending.items.len > 0) {
+                const req = solo_pending.orderedRemove(0);
+                defer { _ = close(req.fd); req.freeBody(); }
+                self.handleCompletion(req.fd, req.body, req.isChat()) catch |err| {
+                    fatalIfGpuTimeout(err);
+                    std.debug.print("HTTP request error: {}\n", .{err});
+                    sendError(req.fd, 500, "internal_error", "internal server error");
+                };
+                continue;
+            }
+
             // Wait for first incoming request at 0% CPU while accept thread answers /health and /v1/models
-            accept_q.drain(&pending, self.a, -1);
-            if (pending.items.len == 0) continue;
+            if (pending.items.len == 0) {
+                accept_q.drain(&pending, self.a, -1);
+                if (pending.items.len == 0) continue;
+            } else {
+                accept_q.drain(&pending, self.a, 0);
+            }
 
             // Brief 5 ms coalesce window to catch concurrent bursts (asyncio/ThreadPool/multi-agent fan-out)
             if (pending.items.len == 1 and !force_batch) {
@@ -1217,12 +1247,20 @@ pub const ServerEngine = struct {
                 // Non-blocking drain for any newly arrived requests between decode steps!
                 accept_q.drain(&pending, self.a, 0);
 
-                // Admit pending requests into any free stream slots
-                for (0..cap) |sid| {
-                    if (pending.items.len == 0) break;
-                    if (!slots[sid].active) {
-                        const req = pending.orderedRemove(0);
-                        self.admitIntoErgoSlot(sid, slot_ctx, req, &slots[sid]);
+                // Admit pending requests into any free stream slots unless a long-context
+                // request is already waiting for the full-context solo path (prevents starvation).
+                if (solo_pending.items.len == 0) {
+                    for (0..cap) |sid| {
+                        while (pending.items.len > 0 and !slots[sid].active and solo_pending.items.len == 0) {
+                            const req = pending.orderedRemove(0);
+                            if (!self.admitIntoErgoSlot(sid, slot_ctx, req, &slots[sid])) {
+                                solo_pending.append(self.a, req) catch {
+                                    sendError(req.fd, 500, "internal_error", "failed to queue long-context request");
+                                    _ = close(req.fd);
+                                    req.freeBody();
+                                };
+                            }
+                        }
                     }
                 }
 
@@ -1239,7 +1277,7 @@ pub const ServerEngine = struct {
                     }
                 }
                 if (b == 0) {
-                    if (pending.items.len == 0) break;
+                    if (pending.items.len == 0 or solo_pending.items.len > 0) break;
                     continue;
                 }
 
