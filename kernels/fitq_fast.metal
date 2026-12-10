@@ -1698,7 +1698,7 @@ kernel void fitq_fast_moe_up_post_kernel(
         FITQ_UNROLL for (uint k = 0u; k < 8u; ++k) {
             float val = a[k] * 0.03125f;
             if constexpr (OUT_BF16 == 2u) {
-                half hv = half(val * 0.125f);
+                half hv = half(clamp(val * 0.125f, -65504.0f, 65504.0f));
                 ((device half*)act_bf16)[out_off + k * 128u + tid] = hv;
                 col_sum += float(hv) * 8.0f;
             } else if constexpr (OUT_BF16 != 0u) {
@@ -3300,7 +3300,7 @@ kernel void fitq_fast_shared_up_post_rht_kernel(
         FITQ_UNROLL for (uint k = 0u; k < 8u; ++k) {
             float val = a[k] * 0.03125f;
             if constexpr (OUT_BF16 == 2u) {
-                half hv = half(val * 0.125f);
+                half hv = half(clamp(val * 0.125f, -65504.0f, 65504.0f));
                 ((device half*)dn_x_bf16)[out_off + k * 128u + tid] = hv;
                 col_sum += float(hv) * 8.0f;
             } else if constexpr (OUT_BF16 != 0u) {
@@ -4809,21 +4809,21 @@ template [[host_name("fitq_fast_packed_r2_16_ctg_t6")]] kernel void fitq_fast_pa
 inline float ff_dot_tile_f16(uint4 rv, const device uint4* xh_u4, uint tc) {
     uint4 xA = xh_u4[(tc << 1u) + 0u];
     uint4 xB = xh_u4[(tc << 1u) + 1u];
-    half4 s = fma(half4(as_type<char4>(rv.x)), as_type<half4>(xA.xy),
-              fma(half4(as_type<char4>(rv.y)), as_type<half4>(xA.zw),
-              fma(half4(as_type<char4>(rv.z)), as_type<half4>(xB.xy),
-                  half4(as_type<char4>(rv.w)) * as_type<half4>(xB.zw))));
-    return (float(s.x) + float(s.y)) + (float(s.z) + float(s.w));
+    float4 s = fma(float4(as_type<char4>(rv.x)), float4(as_type<half4>(xA.xy)),
+               fma(float4(as_type<char4>(rv.y)), float4(as_type<half4>(xA.zw)),
+               fma(float4(as_type<char4>(rv.z)), float4(as_type<half4>(xB.xy)),
+                   float4(as_type<char4>(rv.w)) * float4(as_type<half4>(xB.zw)))));
+    return (s.x + s.y) + (s.z + s.w);
 }
 
 inline float ff_dot_w4_f16(half4 w0, half4 w1, half4 w2, half4 w3, const device uint4* xh_u4, uint tc) {
     uint4 xA = xh_u4[(tc << 1u) + 0u];
     uint4 xB = xh_u4[(tc << 1u) + 1u];
-    half4 s = fma(w0, as_type<half4>(xA.xy),
-              fma(w1, as_type<half4>(xA.zw),
-              fma(w2, as_type<half4>(xB.xy),
-                  w3 * as_type<half4>(xB.zw))));
-    return (float(s.x) + float(s.y)) + (float(s.z) + float(s.w));
+    float4 s = fma(float4(w0), float4(as_type<half4>(xA.xy)),
+               fma(float4(w1), float4(as_type<half4>(xA.zw)),
+               fma(float4(w2), float4(as_type<half4>(xB.xy)),
+                   float4(w3) * float4(as_type<half4>(xB.zw)))));
+    return (s.x + s.y) + (s.z + s.w);
 }
 
 // 11a-1. plain8 r=1 FP16-X (2x unroll, TG=64 -> 2 rows/TG = 4096 TGs on 8192!)
@@ -5741,7 +5741,7 @@ inline void ff_emit_fwht8_256t_f16(
         float4 pr = simd_shuffle_xor(v, mask);
         v = ((k & mask) == 0u) ? (v + pr) : (pr - v);
     }
-    half4 hv = half4(v * (0.03125f * 0.125f));
+    half4 hv = half4(clamp(v * (0.03125f * 0.125f), float4(-65504.0f), float4(65504.0f)));
     *(device uint2*)(dst_f16 + out_off + k * 128u + col_grp * 4u) = as_type<uint2>(hv);
 
     float s = (float(hv.x) + float(hv.y)) + (float(hv.z) + float(hv.w));
